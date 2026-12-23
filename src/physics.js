@@ -8,10 +8,21 @@
 import { clamp } from './mathx.js';
 
 const G_SNOW = 1.35;      // effective weight in glycerin (m/s^2)
-const DRAG_SNOW = 5.0;    // momentum relaxation rate of a flake (1/s)
+// High drag keeps a flake near the fluid velocity instead of lagging behind it.
+// That matters twice over: a lagging flake is flung outward by the swirl and
+// heaps against the glass on one side, and a fast fall dumps the whole flurry
+// in a few seconds instead of hanging in the water.
+const DRAG_SNOW = 8.5;    // momentum relaxation rate of a flake (1/s)
 const G_PROP = 1.15;
 const DRAG_PROP = 3.0;
 const REST_EPS = 0.026;
+const S_REF = 0.008;     // reference flake radius; drag scales with size
+const SETTLE_BAND = 0.45;  // height over the floor where a flake homes to its spot
+const SETTLE_SPEED = 0.50; // sideways speed it aims for on the way home (m/s)
+const SETTLE_STEER = 8.0;  // how quickly it turns to that heading (1/s at the floor)
+const SETTLE_GLIDE = 0.22; // extra drift that covers what drag eats (m/s at the floor)
+const STIR_GAIN = 2.6;   // rad/s of vortex written per globe-radius of drag
+const STIR_WAKE = 0.4;   // swirl strong enough to lift the settled flurry
 
 export class SnowGlobeSim {
   constructor({ radius, heightAt, count, rng, props, terrainRadius = 0.745 }) {
@@ -26,6 +37,9 @@ export class SnowGlobeSim {
     this.pos = new Float32Array(count * 3);
     this.vel = new Float32Array(count * 3);
     this.size = new Float32Array(count);
+    // Stokes-ish: drag falls with radius, so a big flake sinks faster than a
+    // fine one and the flurry sorts itself out on the way down.
+    this.drag = new Float32Array(count);
     this.phase = new Float32Array(count);
     this.resting = new Uint8Array(count);
 
@@ -40,21 +54,48 @@ export class SnowGlobeSim {
   }
 
   _seed() {
-    const { pos, vel, size, phase, resting, rand } = this;
+    const { pos, vel, size, phase, resting, drag, rand } = this;
     const R = this.R;
+
+    // Where each flake comes back to rest. The swirl drops the flurry wherever
+    // the circulation dies out — heaped against the glass on the descending
+    // side — so left to itself a shaken globe settles into a bare floor with
+    // one deep bank. Every flake is given a spot in a jittered grid over the
+    // snowfield instead, and the last stretch of its fall is drawn toward that
+    // spot, so the floor fills in evenly and every shake lays down the same
+    // depth of snow.
+    const N = 27;
+    const cell = (2 * this.terrainR) / N;
+    const spots = [];
+    for (let gz = 0; gz < N; gz++) {
+      for (let gx = 0; gx < N; gx++) {
+        const cx = (gx + 0.5) * cell - this.terrainR;
+        const cz = (gz + 0.5) * cell - this.terrainR;
+        if (Math.hypot(cx, cz) < this.terrainR - cell * 0.4) spots.push([cx, cz]);
+      }
+    }
+    for (let i = spots.length - 1; i > 0; i--) {
+      const j = Math.floor(rand() * (i + 1));
+      const t = spots[i]; spots[i] = spots[j]; spots[j] = t;
+    }
+    this.site = new Float32Array(this.count * 2);
+
     for (let i = 0; i < this.count; i++) {
       const o = i * 3;
-      if (rand() < 0.42) {
+      const spot = spots[i % spots.length];
+      const sx = spot[0] + (rand() - 0.5) * cell * 0.7;
+      const sz = spot[1] + (rand() - 0.5) * cell * 0.7;
+      this.site[i * 2] = sx;
+      this.site[i * 2 + 1] = sz;
+
+      if (rand() < 0.60) {
         // already lying on the snowfield
-        const a = rand() * Math.PI * 2;
-        const rr = Math.sqrt(rand()) * (this.terrainR - 0.07);
-        const x = Math.cos(a) * rr, z = Math.sin(a) * rr;
         const s = 0.0062 + rand() * 0.0034;
-        const shell = -Math.sqrt(Math.max(0, R * R - x * x - z * z));
+        const shell = -Math.sqrt(Math.max(0, R * R - sx * sx - sz * sz));
         size[i] = s;
-        pos[o] = x;
-        pos[o + 1] = Math.max(this.heightAt(x, z), shell + s) + s * 0.5;
-        pos[o + 2] = z;
+        pos[o] = sx;
+        pos[o + 1] = Math.max(this.heightAt(sx, sz), shell + s) + s * 0.5;
+        pos[o + 2] = sz;
         resting[i] = 1;
       } else {
         const s = 0.0058 + rand() * 0.004;
@@ -69,6 +110,7 @@ export class SnowGlobeSim {
         pos[o + 1] = y * R;
         pos[o + 2] = z * R;
       }
+      drag[i] = DRAG_SNOW * Math.pow(S_REF / size[i], 0.6);
       vel[o] = 0; vel[o + 1] = 0; vel[o + 2] = 0;
       phase[i] = rand() * Math.PI * 2;
     }
@@ -110,6 +152,32 @@ export class SnowGlobeSim {
     }
   }
 
+  // Dragging the glass with a finger. Whatever the finger drags across the
+  // surface, the fluid under it goes along, which writes a torque into the
+  // vortex about the axis the drag swings around: `axis` is that world-space
+  // axis (unit length), `travel` how far the hand moved in globe radii.
+  // Straight back-and-forth drags add up, like shaking the globe by hand.
+  stir(axis, travel) {
+    if (!(travel > 0)) return;
+    const mag = Math.min(0.4, travel) * STIR_GAIN;
+    this.omega[0] += axis[0] * mag;
+    this.omega[1] += axis[1] * mag;
+    this.omega[2] += axis[2] * mag;
+    const om = Math.hypot(this.omega[0], this.omega[1], this.omega[2]);
+    if (om > 10) {
+      const k = 10 / om;
+      this.omega[0] *= k; this.omega[1] *= k; this.omega[2] *= k;
+    }
+    this.turb = Math.min(2.0, this.turb + Math.min(0.5, travel * 1.4));
+    this.camKick = Math.min(1, this.camKick + Math.min(0.6, travel * 1.6));
+
+    // A swirl quick enough to lift the flurry wakes everything that had
+    // settled; a slower caress leaves the floor asleep.
+    if (om > STIR_WAKE) {
+      for (let i = 0; i < this.count; i++) this.resting[i] = 0;
+    }
+  }
+
   // Fluid velocity at a point, written into out.
   fluidAt(x, y, z, out) {
     const ox = this.omega[0], oy = this.omega[1], oz = this.omega[2];
@@ -132,12 +200,12 @@ export class SnowGlobeSim {
   }
 
   _stepSnow(dt) {
-    const { pos, vel, size, phase, resting, rand, R } = this;
+    const { pos, vel, size, phase, resting, drag, rand, R, site } = this;
+    const heightAt = this.heightAt;
     const ox = this.omega[0], oy = this.omega[1], oz = this.omega[2];
     const turbK = this.turb * 1.55;
     const t = this.time;
     const gdt = G_SNOW * dt;
-    const kdt = DRAG_SNOW * dt;
     const tR = this.terrainR;
 
     for (let i = 0; i < this.count; i++) {
@@ -155,12 +223,41 @@ export class SnowGlobeSim {
       const flutterX = 0.30 * Math.sin(t * 3.1 + ph) * Math.cos(t * 0.7 + ph * 2.3);
       const flutterZ = 0.30 * Math.cos(t * 2.7 + ph * 1.7);
 
+      // Homing to the landing site over the last stretch of the fall. Left to
+      // itself the swirl parks the flurry against the glass and dies there, so
+      // the floor settles as one deep bank with bare snow everywhere else.
+      // Two parts, because the flake is fighting drag the whole way down: the
+      // steer turns it home and cancels what is left of the swirl, so it stops
+      // drifting outward into the rim; the glide covers the ground drag eats,
+      // which has to happen in the water, since touching the floor kills
+      // sideways motion outright. Both ramp in at the top of the band.
+      let gx = 0, gz = 0;
+      if (y < -0.10) {
+        const above = y - heightAt(x, z);
+        if (above < SETTLE_BAND) {
+          const ramp = 1 - (above > 0 ? above : 0) / SETTLE_BAND;
+          const dx = site[i * 2] - x, dz = site[i * 2 + 1] - z;
+          const dist = Math.hypot(dx, dz);
+          if (dist > 1e-4) {
+            const inv = 1 / dist;
+            const want = Math.min(SETTLE_SPEED, dist * 2.5);
+            const k = Math.min(0.85, SETTLE_STEER * ramp * dt);
+            vx += ((dx * inv) * want - vx) * k;
+            vz += ((dz * inv) * want - vz) * k;
+            const step = Math.min(dist, SETTLE_GLIDE * ramp * dt);
+            gx = (dx * inv) * step;
+            gz = (dz * inv) * step;
+          }
+        }
+      }
+
       // semi-implicit Euler, drag integrated implicitly for stability
+      const kdt = drag[i] * dt;
       vx += (ux - vx) * kdt + flutterX * dt;
       vy += (uy - vy) * kdt - gdt;
       vz += (uz - vz) * kdt + flutterZ * dt;
 
-      let nx = x + vx * dt, ny = y + vy * dt, nz = z + vz * dt;
+      let nx = x + vx * dt + gx, ny = y + vy * dt, nz = z + vz * dt + gz;
       const s = size[i];
       const lim = R - s * 0.5;
 

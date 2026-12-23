@@ -28,16 +28,6 @@ function run(sim, seconds, each) {
   }
 }
 
-test('the globe holds every required asset', () => {
-  const { scene } = makeSim('assets');
-  const kinds = new Set(scene.props.map((p) => p.kind));
-  for (const k of ['tree', 'nativity', 'snowman', 'reindeer', 'gift', 'person', 'rabbit', 'fox', 'robin']) {
-    assert.ok(kinds.has(k), `missing ${k}`);
-  }
-  assert.ok(scene.props.filter((p) => p.kind === 'gift').length >= 3);
-  assert.ok(scene.props.filter((p) => p.kind === 'person').length >= 2);
-});
-
 test('layout keeps props on the snow and apart from each other', () => {
   for (const seed of ['a', 'b', 'c', 'd', 'e']) {
     const { scene } = makeSim(seed);
@@ -57,6 +47,29 @@ test('layout keeps props on the snow and apart from each other', () => {
         assert.ok(d > (a.foot + b.foot) * 0.8, `${a.kind} overlaps ${b.kind} in seed ${seed}`);
       }
     }
+  }
+});
+
+test('snow is banked thick against the glass, not sunk into the collar', () => {
+  // The collar's inner lip tops out at y = -0.585. If the field dives below
+  // that at the rim, the base reads as a wooden trough with a dark hole
+  // behind it instead of a floor filled with snow.
+  const LIP = -0.585;
+  for (const seed of ['rim-a', 'rim-b', 'rim-c', 'rim-d']) {
+    const { scene } = makeSim(seed);
+    const h = scene.terrain.heightAt;
+    for (let i = 0; i < 24; i++) {
+      const a = (i / 24) * Math.PI * 2;
+      const rim = h(Math.cos(a) * 0.665, Math.sin(a) * 0.665);
+      assert.ok(rim > LIP + 0.01,
+        `${seed}: the rim banks to ${rim.toFixed(3)}, below the collar lip`);
+      const trough = h(Math.cos(a) * 0.42, Math.sin(a) * 0.42);
+      assert.ok(rim > trough + 0.02,
+        `${seed}: the field does not climb toward the glass (${trough.toFixed(3)} -> ${rim.toFixed(3)})`);
+    }
+    // and its outer edge still tucks away under the collar's top face
+    assert.ok(h(0.742, 0) < -0.652 && h(0, -0.742) < -0.652,
+      'the rim must tuck into the collar rather than float over it');
   }
 });
 
@@ -176,10 +189,111 @@ test('loose gifts and animals tumble, stay inside, and land again', () => {
   assert.ok(loose.filter((p) => p.grounded).length >= loose.length - 1, 'loose props never settled');
 });
 
+test('a hand dragged across the glass stirs the snow like a shake', () => {
+  const { sim } = makeSim('stir');
+  run(sim, 20);
+  const settled = sim.restingFraction();
+  assert.ok(settled > 0.75, `the globe never settled: ${settled.toFixed(2)}`);
+
+  // a fingertip resting on the glass writes almost nothing
+  sim.stir([0, 1, 0], 0.01);
+  assert.equal(sim.restingFraction(), settled, 'a caress must not lift the floor');
+  assert.ok(sim.maxSpeed() < 0.05, 'a caress must not set the flurry moving');
+
+  // one sweep of the hand: torque about n x drag, so the fluid under the
+  // finger travels the way the finger did (dragging right spins about +y,
+  // which pushes the front of the globe to +x).
+  const axis = [0, 1, 0];
+  for (let i = 0; i < 24; i++) sim.stir(axis, 0.12);
+  assert.ok(sim.restingFraction() < 0.2,
+    `the sweep left ${sim.restingFraction().toFixed(2)} of the snow asleep`);
+  const u = [0, 0, 0];
+  sim.fluidAt(0, 0, 0.9, u);
+  assert.ok(u[0] > 0.3,
+    `drag right must push the front of the fluid right, got ${u[0].toFixed(2)}`);
+
+  run(sim, 1);
+  const kePeak = sim.kinetic();
+  assert.ok(kePeak > 40, `the hand barely moved the snow: KE ${kePeak.toFixed(1)}`);
+  run(sim, 8);
+  assert.ok(sim.kinetic() < kePeak * 0.2, 'the stir never decayed');
+  run(sim, 20);
+  assert.ok(sim.restingFraction() > 0.7, 'the snow never settled again after the drag');
+
+  // and a long drag cannot outrun the vortex clamp
+  for (let i = 0; i < 80; i++) sim.stir([1, 0, 0], 0.4);
+  assert.ok(Math.hypot(...sim.omega) <= 10 + 1e-6, 'stirring bypassed the speed cap');
+});
+
+test('the globe is filled densely enough to read as snow', () => {
+  const scene = buildScene('dense');
+  assert.ok(scene.snowCount >= 2400, `only ${scene.snowCount} flakes`);
+  const sim = new SnowGlobeSim({
+    radius: scene.R,
+    heightAt: scene.terrain.heightAt,
+    terrainRadius: scene.terrain.radius,
+    count: scene.snowCount,
+    rng: makeRng(hashSeed('dense::snow')),
+    props: scene.props,
+  });
+  assert.ok(sim.count < 16000, 'must fit one 16-bit sprite index buffer');
+  sim.shake(1.3);
+  for (let i = 0; i < 90 * 6; i++) {
+    sim.step(DT);
+    if (i % 15 === 0) assert.equal(sim.outsideCount(), 0, 'a flake left the globe');
+  }
+  assert.ok(sim.restingFraction() < 0.98, 'the whole flurry never moved');
+});
+
+test('coarse flakes sink faster than fine ones', () => {
+  // Sampled at half a second: by two seconds the coarse flakes have landed and
+  // dropped out of the sample, which hides the very effect being measured.
+  const { sim } = makeSim('drag-sort', 900);
+  run(sim, 0.5);
+  let big = 0, nBig = 0, fine = 0, nFine = 0;
+  for (let i = 0; i < sim.count; i++) {
+    if (sim.resting[i]) continue;
+    const down = -sim.vel[i * 3 + 1];
+    if (sim.size[i] > 0.009) { big += down; nBig++; }
+    else if (sim.size[i] < 0.0068) { fine += down; nFine++; }
+  }
+  assert.ok(nBig > 40 && nFine > 40, `not enough flakes in the size buckets: ${nBig}/${nFine}`);
+  const vBig = big / nBig, vFine = fine / nFine;
+  assert.ok(vBig > vFine * 1.08,
+    `fall speed should follow size: ${vFine.toFixed(3)} fine vs ${vBig.toFixed(3)} coarse`);
+});
+
 test('different seeds give different scenes', () => {
   const a = makeSim('one').scene;
   const b = makeSim('two').scene;
   const pa = a.props.map((p) => p.kind + p.anchor[0].toFixed(3)).join('|');
   const pb = b.props.map((p) => p.kind + p.anchor[0].toFixed(3)).join('|');
   assert.notEqual(pa, pb);
+});
+
+test('the cast is rolled per seed, with every kind of hero reachable', () => {
+  const HEROES = ['tree', 'snowman', 'church', 'cottage', 'nativity', 'cardinal', 'dove', 'reindeer'];
+  const seeds = [];
+  for (let i = 0; i < 32; i++) seeds.push('cast-' + i);
+  const heroCounts = Object.fromEntries(HEROES.map((k) => [k, 0]));
+  const casts = new Set();
+  let soloHeroes = 0;
+  for (const seed of seeds) {
+    const scene = buildScene(seed);
+    const heroes = scene.props.filter((p) => HEROES.includes(p.kind)).map((p) => p.kind);
+    assert.ok(heroes.length >= 1, `${seed} has no hero piece at all`);
+    assert.ok(heroes.length <= 3, `${seed} has ${heroes.length} hero pieces`);
+    if (heroes.length === 1) soloHeroes++;
+    for (const k of heroes) heroCounts[k]++;
+    casts.add(heroes.slice().sort().join('+'));
+    // the small loose pieces give the shake something to throw around
+    assert.ok(scene.props.filter((p) => p.loose).length >= 3, `${seed} has too few loose pieces`);
+  }
+  assert.ok(soloHeroes >= 3, `only ${soloHeroes} seeds are a single hero piece`);
+  for (const k of HEROES) assert.ok(heroCounts[k] > 0, `${k} never appears in ${seeds.length} seeds`);
+  assert.ok(casts.size >= 10, `only ${casts.size} distinct casts over ${seeds.length} seeds`);
+  const noTree = [...casts].filter((c) => !c.split('+').includes('tree'));
+  const noSnowman = [...casts].filter((c) => !c.split('+').includes('snowman'));
+  assert.ok(noTree.length > 0 && noSnowman.length > 0,
+    'every cast holds a tree or a snowman, so the roll is not really free');
 });

@@ -38,33 +38,70 @@ void main() {
   gl_FragColor = vec4(c * uTint, 1.0);
 }`;
 
-const VERT_POINT = `
+// Sprites are camera-facing quads rather than gl.POINTS so each one can be
+// stretched along its own screen-space velocity: snow in fast fluid smears
+// into a streak, which is most of the read of "the globe was just shaken".
+const VERT_SPRITE = `
 attribute vec3 aPos;
-attribute vec4 aParam; // size, alpha, unused, unused
+attribute vec3 aVel;
+attribute vec4 aParam;  // radius (world), alpha, stretch gain, seed
+attribute vec2 aCorner; // unit quad corner
 attribute vec3 aCol;
 uniform mat4 uProj, uView;
+uniform vec2 uRes;
 uniform float uPxScale;
-varying float vA;
+uniform float uShutter;
+varying vec2 vLoc;
+varying float vA, vSeed;
 varying vec3 vC;
 void main() {
-  vec4 e = uView * vec4(aPos, 1.0);
-  gl_Position = uProj * e;
-  float d = max(-e.z, 0.02);
-  gl_PointSize = clamp(aParam.x * uPxScale / d, 1.0, 190.0);
-  vA = aParam.y;
+  vec4 eye = uView * vec4(aPos, 1.0);
+  vec4 clip = uProj * eye;
+  float d = max(-eye.z, 0.03);
+
+  float px = clamp(aParam.x * uPxScale / d, 1.0, 90.0);
+  float spdPx = length((uView * vec4(aVel, 0.0)).xy) * uPxScale / d;
+  float stretch = clamp(spdPx * uShutter * aParam.z / px, 0.0, 5.0);
+
+  vec2 dir = vec2(1.0, 0.0);
+  if (spdPx > 0.35) {
+    vec2 s = (uView * vec4(aVel, 0.0)).xy;
+    dir = s / length(s);
+  }
+  vec2 perp = vec2(-dir.y, dir.x);
+  vec2 offPx = dir * (aCorner.y * px * (1.0 + stretch)) + perp * (aCorner.x * px);
+  clip.xy += offPx * 2.0 / uRes * clip.w;
+
+  gl_Position = clip;
+  vLoc = aCorner;
+  vA = aParam.y / sqrt(1.0 + stretch);
+  vSeed = aParam.w;
   vC = aCol;
 }`;
 
-const FRAG_POINT = `
+// uMode 0: a flake, bright core inside a soft body, with a slow glint.
+// uMode 1: a lamp glow, a soft additive halo.
+const FRAG_SPRITE = `
 precision highp float;
-varying float vA;
+varying vec2 vLoc;
+varying float vA, vSeed;
 varying vec3 vC;
+uniform float uMode;
+uniform float uTime;
 void main() {
-  vec2 d = gl_PointCoord - 0.5;
-  float r = length(d) * 2.0;
-  if (r > 1.0) discard;
-  float a = smoothstep(1.0, 0.25, r) * vA;
-  gl_FragColor = vec4(vC, a);
+  float r2 = dot(vLoc, vLoc);
+  if (r2 > 1.0) discard;
+  float a, w;
+  if (uMode > 0.5) {
+    a = exp(-r2 * 3.4) * vA;
+    w = 1.0;
+  } else {
+    float body = 1.0 - smoothstep(0.40, 1.0, sqrt(r2));
+    float tw = 0.86 + 0.14 * sin(uTime * 2.1 + vSeed * 41.0);
+    a = body * vA * tw;
+    w = 0.74 + 0.60 * exp(-r2 * 6.0);
+  }
+  gl_FragColor = vec4(vC * w, a);
 }`;
 
 const VERT_GLASS = `
@@ -125,10 +162,6 @@ void main() { gl_Position = vec4(aPos, 0.999, 1.0); }`;
 const FRAG_BG = `
 precision highp float;
 uniform vec2 uRes;
-uniform float uTime;
-float hash(vec2 p) {
-  return fract(sin(dot(p, vec2(12.9898, 78.233))) * 43758.5453);
-}
 void main() {
   vec2 uv = gl_FragCoord.xy / uRes;
   vec2 p = uv - vec2(0.5, 0.46);
@@ -145,7 +178,9 @@ void main() {
   c = mix(c, mix(vec3(0.035, 0.026, 0.022), vec3(0.085, 0.055, 0.038), glow * 0.7), table * 0.55);
   // vignette
   c *= 1.0 - 0.55 * smoothstep(0.28, 0.95, length(uv - vec2(0.5, 0.5)));
-  c += (hash(gl_FragCoord.xy + uTime) - 0.5) * 0.012;
+  // ordered dither against 8-bit banding; cheaper than per-pixel noise
+  float dither = fract(gl_FragCoord.x * 0.7548776662 + gl_FragCoord.y * 0.5698402910);
+  c += (dither - 0.5) * 0.008;
   gl_FragColor = vec4(c, 1.0);
 }`;
 
@@ -176,11 +211,16 @@ function locs(gl, p, names) {
   return o;
 }
 
+const SPRITE_CORNERS = [-1, -1, 1, -1, 1, 1, -1, 1];
+
 export class Renderer {
   constructor(canvas, scene) {
     const gl = canvas.getContext('webgl', {
       alpha: false,
-      antialias: true,
+      // MSAA on a multi-megapixel target is the first thing to go on a weak
+      // GPU; the page renders above CSS resolution instead, which doubles as
+      // free antialiasing.
+      antialias: false,
       depth: true,
       premultipliedAlpha: false,
       powerPreference: 'high-performance',
@@ -202,12 +242,16 @@ export class Renderer {
       aNrm: gl.getAttribLocation(this.meshProg, 'aNrm'),
       aCol: gl.getAttribLocation(this.meshProg, 'aCol'),
     };
-    this.pointProg = program(gl, VERT_POINT, FRAG_POINT);
-    this.pointLoc = locs(gl, this.pointProg, ['uProj', 'uView', 'uPxScale']);
-    this.pointAttr = {
-      aPos: gl.getAttribLocation(this.pointProg, 'aPos'),
-      aParam: gl.getAttribLocation(this.pointProg, 'aParam'),
-      aCol: gl.getAttribLocation(this.pointProg, 'aCol'),
+    this.spriteProg = program(gl, VERT_SPRITE, FRAG_SPRITE);
+    this.spriteLoc = locs(gl, this.spriteProg, [
+      'uProj', 'uView', 'uRes', 'uPxScale', 'uShutter', 'uMode', 'uTime',
+    ]);
+    this.spriteAttr = {
+      aPos: gl.getAttribLocation(this.spriteProg, 'aPos'),
+      aVel: gl.getAttribLocation(this.spriteProg, 'aVel'),
+      aParam: gl.getAttribLocation(this.spriteProg, 'aParam'),
+      aCorner: gl.getAttribLocation(this.spriteProg, 'aCorner'),
+      aCol: gl.getAttribLocation(this.spriteProg, 'aCol'),
     };
     this.glassProg = program(gl, VERT_GLASS, FRAG_GLASS);
     this.glassLoc = locs(gl, this.glassProg, ['uProj', 'uView', 'uCam']);
@@ -230,9 +274,12 @@ export class Renderer {
     gl.bindBuffer(gl.ARRAY_BUFFER, this.shadowBuf);
     gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 1, -1, 1, 1, -1, -1, 1, 1, -1, 1]), gl.STATIC_DRAW);
 
-    this.pointBuf = gl.createBuffer();
-    this.pointCapacity = 0;
-    this.pointData = new Float32Array(0);
+    // Sprite geometry: four camera-facing corners per particle, expanded in the
+    // vertex shader, indexed so the per-frame upload stays one buffer.
+    this.spriteBuf = gl.createBuffer();
+    this.spriteIdxBuf = gl.createBuffer();
+    this.spriteCap = 0;
+    this.spriteData = new Float32Array(0);
 
     this.camera = {
       eye: [0, 0.1, 3.4],
@@ -258,6 +305,26 @@ export class Renderer {
     const rec = { buf, count: mesh.count };
     this.gpu.push(rec);
     return rec;
+  }
+
+  // Four vertices and two triangles per particle, with a static index buffer so
+  // only 4x15 floats per particle are rewritten each frame.
+  _allocSprites(n) {
+    const gl = this.gl;
+    if (n === this.spriteCap && this.spriteCap > 0) return;
+    if (n > 16000) throw new Error('too many particles for one 16-bit index buffer');
+    this.spriteCap = n;
+    this.spriteData = new Float32Array(n * 4 * 15);
+    gl.bindBuffer(gl.ARRAY_BUFFER, this.spriteBuf);
+    gl.bufferData(gl.ARRAY_BUFFER, this.spriteData.byteLength, gl.DYNAMIC_DRAW);
+    const idx = new Uint16Array(n * 6);
+    for (let i = 0; i < n; i++) {
+      const b = i * 4, o = i * 6;
+      idx[o] = b; idx[o + 1] = b + 1; idx[o + 2] = b + 2;
+      idx[o + 3] = b; idx[o + 4] = b + 2; idx[o + 5] = b + 3;
+    }
+    gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, this.spriteIdxBuf);
+    gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, idx, gl.STATIC_DRAW);
   }
 
   setScene(scene) {
@@ -391,63 +458,83 @@ export class Renderer {
     }
     this._drawMesh(this.baseGpu, scene.base.material, ident);
 
-    // --- snow and glow sprites --------------------------------------------
+    // --- snow and glows ----------------------------------------------------
     const snowN = sim.count;
     const glowN = (scene.lights || []).length;
-    const total = snowN + glowN;
-    const need = total * 8;
-    if (this.pointData.length < need) {
-      this.pointData = new Float32Array(need);
-      gl.bindBuffer(gl.ARRAY_BUFFER, this.pointBuf);
-      gl.bufferData(gl.ARRAY_BUFFER, this.pointData.byteLength, gl.DYNAMIC_DRAW);
-    }
-    const d = this.pointData;
+    this._allocSprites(snowN + glowN);
+
+    const d = this.spriteData;
+    const CORNER = SPRITE_CORNERS;
+    let w = 0;
     for (let i = 0; i < snowN; i++) {
-      const o = i * 8, s = i * 3;
-      d[o] = sim.pos[s];
-      d[o + 1] = sim.pos[s + 1];
-      d[o + 2] = sim.pos[s + 2];
-      d[o + 3] = sim.size[i];
-      d[o + 4] = sim.resting[i] ? 0.70 : 0.92;
-      d[o + 5] = 0.94;
-      d[o + 6] = 0.965;
-      d[o + 7] = 1.0;
+      const s = i * 3;
+      const x = sim.pos[s], y = sim.pos[s + 1], z = sim.pos[s + 2];
+      const vx = sim.vel[s], vy = sim.vel[s + 1], vz = sim.vel[s + 2];
+      const rest = sim.resting[i];
+      // Settled snow is a blanket: wider, softer and less transparent than a
+      // flake in flight, so the floor fills in instead of reading as grit.
+      const size = sim.size[i] * (rest ? 1.9 : 1.35);
+      const alpha = rest ? 0.66 : 0.82;
+      const gain = rest ? 0 : 1;
+      const seed = (i * 0.6180339887498949) % 1;
+      for (let c = 0; c < 4; c++) {
+        d[w++] = x; d[w++] = y; d[w++] = z;
+        d[w++] = vx; d[w++] = vy; d[w++] = vz;
+        d[w++] = size; d[w++] = alpha; d[w++] = gain; d[w++] = seed;
+        d[w++] = CORNER[c * 2]; d[w++] = CORNER[c * 2 + 1];
+        d[w++] = 0.93; d[w++] = 0.95; d[w++] = 1.0;
+      }
     }
     for (let i = 0; i < glowN; i++) {
       const Lg = scene.lights[i];
-      const o = (snowN + i) * 8;
-      d[o] = Lg.p[0]; d[o + 1] = Lg.p[1]; d[o + 2] = Lg.p[2];
-      d[o + 3] = Lg.size;
-      d[o + 4] = Lg.alpha * (0.85 + 0.15 * Math.sin(time * 2.2 + i));
-      d[o + 5] = Lg.color[0]; d[o + 6] = Lg.color[1]; d[o + 7] = Lg.color[2];
+      const alpha = Lg.alpha * (0.85 + 0.15 * Math.sin(time * 2.2 + i));
+      for (let c = 0; c < 4; c++) {
+        d[w++] = Lg.p[0]; d[w++] = Lg.p[1]; d[w++] = Lg.p[2];
+        d[w++] = 0; d[w++] = 0; d[w++] = 0;
+        d[w++] = Lg.size; d[w++] = alpha; d[w++] = 0; d[w++] = i * 0.37;
+        d[w++] = CORNER[c * 2]; d[w++] = CORNER[c * 2 + 1];
+        d[w++] = Lg.color[0]; d[w++] = Lg.color[1]; d[w++] = Lg.color[2];
+      }
     }
 
     const pxScale = 0.5 * H * cam.proj[5];
-    gl.useProgram(this.pointProg);
-    gl.bindBuffer(gl.ARRAY_BUFFER, this.pointBuf);
-    gl.bufferSubData(gl.ARRAY_BUFFER, 0, d);
-    const P = this.pointLoc;
-    gl.uniformMatrix4fv(P.uProj, false, cam.proj);
-    gl.uniformMatrix4fv(P.uView, false, cam.view);
-    gl.uniform1f(P.uPxScale, pxScale);
-    const pA = this.pointAttr.aPos;
-    const pP = this.pointAttr.aParam;
-    const pC = this.pointAttr.aCol;
-    gl.enableVertexAttribArray(pA);
-    gl.vertexAttribPointer(pA, 3, gl.FLOAT, false, 32, 0);
-    gl.enableVertexAttribArray(pP);
-    gl.vertexAttribPointer(pP, 4, gl.FLOAT, false, 32, 12);
-    gl.enableVertexAttribArray(pC);
-    gl.vertexAttribPointer(pC, 3, gl.FLOAT, false, 32, 28);
+    gl.useProgram(this.spriteProg);
+    gl.bindBuffer(gl.ARRAY_BUFFER, this.spriteBuf);
+    gl.bufferSubData(gl.ARRAY_BUFFER, 0, d.subarray(0, w));
+    const S = this.spriteLoc;
+    gl.uniformMatrix4fv(S.uProj, false, cam.proj);
+    gl.uniformMatrix4fv(S.uView, false, cam.view);
+    gl.uniform2f(S.uRes, W, H);
+    gl.uniform1f(S.uPxScale, pxScale);
+    gl.uniform1f(S.uShutter, 0.022);
+    gl.uniform1f(S.uTime, time);
+    const A = this.spriteAttr;
+    gl.enableVertexAttribArray(A.aPos);
+    gl.vertexAttribPointer(A.aPos, 3, gl.FLOAT, false, 60, 0);
+    gl.enableVertexAttribArray(A.aVel);
+    gl.vertexAttribPointer(A.aVel, 3, gl.FLOAT, false, 60, 12);
+    gl.enableVertexAttribArray(A.aParam);
+    gl.vertexAttribPointer(A.aParam, 4, gl.FLOAT, false, 60, 24);
+    gl.enableVertexAttribArray(A.aCorner);
+    gl.vertexAttribPointer(A.aCorner, 2, gl.FLOAT, false, 60, 40);
+    gl.enableVertexAttribArray(A.aCol);
+    gl.vertexAttribPointer(A.aCol, 3, gl.FLOAT, false, 60, 48);
+    gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, this.spriteIdxBuf);
 
     gl.enable(gl.BLEND);
-    gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
     gl.depthMask(false);
-    gl.drawArrays(gl.POINTS, 0, snowN);
+    gl.uniform1f(S.uMode, 0);
+    gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+    gl.drawElements(gl.TRIANGLES, snowN * 6, gl.UNSIGNED_SHORT, 0);
     if (glowN > 0) {
+      gl.uniform1f(S.uMode, 1);
       gl.blendFunc(gl.SRC_ALPHA, gl.ONE);
-      gl.drawArrays(gl.POINTS, snowN, glowN);
+      gl.drawElements(gl.TRIANGLES, glowN * 6, gl.UNSIGNED_SHORT, snowN * 12);
     }
+    // Sprites use five attribute slots; leave none of them enabled for the
+    // mesh pass that follows, or they keep pointing into the sprite buffer.
+    for (const k in A) gl.disableVertexAttribArray(A[k]);
+    gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, null);
     gl.disable(gl.BLEND);
     gl.depthMask(true);
 

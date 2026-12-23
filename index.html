@@ -10,7 +10,7 @@
 </head>
 <body>
 <main class="stage" id="stage">
-  <canvas id="globe" aria-label="A glass snow globe containing a snowman, nativity, reindeer, Christmas tree, gifts, villagers and animals. Drag to orbit, shake to stir the snow."></canvas>
+  <canvas id="globe" aria-label="A glass snow globe holding a snowman, church, cottage, nativity, reindeer, cardinal, dove, Christmas tree, gifts, villagers and animals. Drag to orbit in Camera mode, or grab the glass and stir the snow in Stir mode."></canvas>
 
   <header class="hud hud-top">
     <p class="eyebrow">Procedural winter</p>
@@ -19,11 +19,19 @@
   </header>
 
   <div class="hud hud-bottom">
-    <p class="hint" id="hint">Drag to orbit · tap the globe to shake · Space to shake</p>
     <div class="controls">
-      <button class="btn btn-primary" id="shake" type="button">Shake</button>
-      <button class="btn" id="new" type="button">New globe</button>
+      <div class="modes" role="group" aria-label="What dragging the globe does">
+        <button class="mode is-on" id="mode-camera" type="button" aria-pressed="true"
+          title="Drag to orbit the view">Camera</button>
+        <button class="mode" id="mode-stir" type="button" aria-pressed="false"
+          title="Drag the glass to stir the snow">Stir</button>
+      </div>
+      <div class="actions">
+        <button class="btn btn-primary" id="shake" type="button">Shake</button>
+        <button class="btn" id="new" type="button">New globe</button>
+      </div>
     </div>
+    <p class="hint" id="hint">Drag to orbit · scroll to zoom · Space to shake</p>
   </div>
 
   <div class="flurry" aria-hidden="true"></div>

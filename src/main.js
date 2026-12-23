@@ -9,6 +9,10 @@ const stage = document.getElementById('stage');
 const seedText = document.getElementById('seed');
 const shakeBtn = document.getElementById('shake');
 const newBtn = document.getElementById('new');
+const modeBtns = {
+  camera: document.getElementById('mode-camera'),
+  stir: document.getElementById('mode-stir'),
+};
 const hint = document.getElementById('hint');
 const fallback = document.getElementById('fallback');
 const reduceMotion = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
@@ -43,6 +47,12 @@ let dragMoved = 0;
 let dragStart = 0;
 let lastTap = 0;
 
+// What a drag does: orbit the camera, or grab the glass and stir the snow.
+// The sway is the grab itself — the view leans with the hand, then springs back.
+let mode = 'camera';
+let grabbed = false;
+const sway = { x: 0, y: 0 };
+
 // ---------------------------------------------------------------------------
 
 function fitDistance(aspect) {
@@ -52,10 +62,23 @@ function fitDistance(aspect) {
   return Math.max(dH, Math.min(dW, 7.4));
 }
 
+// The frame budget decides the render resolution, not the device: a GPU that
+// cannot fill 2.7 MP at 10 fps gets a smaller buffer and more snow instead.
+// `?res=1` pins it for an A/B.
+const resOverride = Number.parseFloat(params.get('res') || '');
+const adaptive = !(Number.isFinite(resOverride) && resOverride > 0);
+let resScale = adaptive ? 1 : resOverride;
+let frameEma = 1 / 60;
+let lastAdjust = 0;
+
+function renderDpr() {
+  const base = Math.min(window.devicePixelRatio || 1, 1.5);
+  return Math.max(0.55, base * resScale);
+}
+
 function resize() {
   const w = stage.clientWidth, h = stage.clientHeight;
-  const dpr = Math.min(window.devicePixelRatio || 1, 2);
-  renderer.setViewport(w, h, dpr);
+  renderer.setViewport(w, h, renderDpr());
   cam.dist = fitDistance(w / h) * cam.zoom;
 }
 
@@ -94,6 +117,69 @@ function shake(power = 1.1) {
   setTimeout(() => shakeBtn.classList.remove('is-shaking'), 420);
 }
 
+const HINTS = {
+  camera: coarse
+    ? 'Drag to orbit · pinch to zoom · shake your phone'
+    : 'Drag to orbit · scroll to zoom · Space to shake',
+  stir: coarse
+    ? 'Drag the glass to stir the snow · pinch to zoom · tap to shake'
+    : 'Drag the glass to stir the snow · scroll to zoom · tap to shake',
+};
+
+function setMode(next) {
+  mode = next === 'stir' ? 'stir' : 'camera';
+  for (const name in modeBtns) {
+    const on = name === mode;
+    modeBtns[name].classList.toggle('is-on', on);
+    modeBtns[name].setAttribute('aria-pressed', String(on));
+  }
+  hint.textContent = HINTS[mode];
+  if (mode === 'camera') { sway.x = 0; sway.y = 0; }
+}
+
+// Pixels per globe radius at the current framing: the sphere sits on the
+// camera target, so its projected half-width is tan(asin(1/dist))/tan(fov/2).
+function pxPerRadius() {
+  const half = Math.tan((40 * Math.PI) / 180 / 2);
+  const ang = Math.asin(Math.min(1, 1 / Math.max(cam.dist, 1.001)));
+  return Math.max(48, (Math.tan(ang) / half) * (stage.clientHeight * 0.5));
+}
+
+function onGlobe(p) {
+  const d = Math.hypot(p.x - stage.clientWidth / 2, p.y - stage.clientHeight / 2);
+  return d < pxPerRadius() * 1.12;
+}
+
+// The finger drags the glass and the fluid under it goes along, which is a
+// torque about the axis the drag swings around (n x drag, n = globe to eye).
+// A drag straight across the globe therefore stirs like a hand shake, and
+// back-and-forth drags add up.
+function stirBy(dxPx, dyPx) {
+  if (!sim) return;
+  const px = pxPerRadius();
+  const sx = dxPx / px;
+  const sy = -dyPx / px;
+  const travel = Math.hypot(sx, sy);
+  if (!(travel > 0.0015)) return;
+
+  const cp = Math.cos(cam.pitch), sp = Math.sin(cam.pitch);
+  const cy = Math.cos(cam.yaw), syw = Math.sin(cam.yaw);
+  const n = [syw * cp, sp, cy * cp];       // globe -> eye
+  const r = [cy, 0, -syw];                 // screen right
+  const u = [-sp * syw, cp, -sp * cy];     // screen up
+  const fx = r[0] * sx + u[0] * sy;
+  const fy = r[1] * sx + u[1] * sy;
+  const fz = r[2] * sx + u[2] * sy;
+  const ax = n[1] * fz - n[2] * fy;
+  const ay = n[2] * fx - n[0] * fz;
+  const az = n[0] * fy - n[1] * fx;
+  const al = Math.hypot(ax, ay, az) || 1;
+  sim.stir([ax / al, ay / al, az / al], travel);
+
+  sway.x = clamp(sway.x - dxPx * 0.00085, -0.05, 0.05);
+  sway.y = clamp(sway.y - dyPx * 0.00085, -0.05, 0.05);
+}
+
 // ---------------------------------------------------------------------------
 // input
 
@@ -110,10 +196,13 @@ canvas.addEventListener('pointerdown', (e) => {
     dragging = true;
     dragMoved = 0;
     dragStart = performance.now();
+    // Stir mode only stirs if the hand lands on the glass itself.
+    grabbed = mode === 'stir' && onGlobe(p);
   } else if (pointers.size === 2) {
     const [a, b] = [...pointers.values()];
     pinchDist = Math.hypot(a.x - b.x, a.y - b.y);
     dragging = false;
+    grabbed = false;
   }
   cam.lastTouch = performance.now() / 1000;
 });
@@ -139,8 +228,12 @@ canvas.addEventListener('pointermove', (e) => {
   const dx = p.x - prev.x;
   const dy = p.y - prev.y;
   dragMoved += Math.abs(dx) + Math.abs(dy);
-  cam.yaw -= dx * 0.0062;
-  cam.pitch = clamp(cam.pitch + dy * 0.0045, -0.62, 0.85);
+  if (mode === 'stir') {
+    if (grabbed) stirBy(dx, dy);
+  } else {
+    cam.yaw -= dx * 0.0062;
+    cam.pitch = clamp(cam.pitch + dy * 0.0045, -0.62, 0.85);
+  }
   cam.lastTouch = performance.now() / 1000;
 });
 
@@ -227,17 +320,36 @@ function frame(now) {
   }
   if (steps === 4) acc = 0;
 
+  frameEma += (dt - frameEma) * 0.08;
+  if (adaptive && now - lastAdjust > 500) {
+    if (frameEma > 0.028 && resScale > 0.55) {
+      resScale = Math.max(0.55, resScale - 0.12);
+      lastAdjust = now;
+      resize();
+    } else if (frameEma < 0.0145 && resScale < 1) {
+      resScale = Math.min(1, resScale + 0.05);
+      lastAdjust = now;
+      resize();
+    }
+  }
+
   const idle = now / 1000 - cam.lastTouch;
   if (cam.autoRotate && !dragging && idle > 3) cam.yaw += dt * 0.055;
 
-  const cp = Math.cos(cam.pitch), sp = Math.sin(cam.pitch);
+  // A grabbed globe leans with the hand and springs back.
+  const swayDecay = Math.exp(-6 * dt);
+  sway.x *= swayDecay; sway.y *= swayDecay;
+  const vyaw = cam.yaw + sway.x;
+  const vpitch = cam.pitch + sway.y;
+
+  const cp = Math.cos(vpitch), sp = Math.sin(vpitch);
   const target = [0, -0.045, 0];
   const kick = sim.camKick;
   const wob = kick * 0.018;
   const eye = [
-    target[0] + Math.sin(cam.yaw) * cp * cam.dist + Math.sin(now / 41) * wob,
+    target[0] + Math.sin(vyaw) * cp * cam.dist + Math.sin(now / 41) * wob,
     target[1] + sp * cam.dist + Math.sin(now / 33 + 1.7) * wob * 1.4,
-    target[2] + Math.cos(cam.yaw) * cp * cam.dist,
+    target[2] + Math.cos(vyaw) * cp * cam.dist,
   ];
   renderer.camera.eye = eye;
   renderer.camera.target = target;
@@ -247,7 +359,10 @@ function frame(now) {
   if (beatAt && now > beatAt) {
     beatAt = 0;
     const fps = Math.round((frames * 1000) / Math.max(now - bootAt, 1));
-    beacon(`ready seed=${seed} fps=${fps} flakes=${sim.count} dpr=${window.devicePixelRatio} ${innerWidth}x${innerHeight}`);
+    const gl = renderer.gl;
+    beacon(`ready seed=${seed} fps=${fps} flakes=${sim.count} scale=${resScale.toFixed(2)} ` +
+      `buffer=${gl.drawingBufferWidth}x${gl.drawingBufferHeight} dpr=${window.devicePixelRatio} ` +
+      `${innerWidth}x${innerHeight}`);
   }
 
   requestAnimationFrame(frame);
@@ -281,9 +396,9 @@ function boot() {
     beacon(`error ${err && err.message ? err.message : 'unknown'}`);
     return;
   }
-  if (coarse) {
-    hint.textContent = 'Drag to orbit · tap the globe to shake · shake your phone';
-  }
+  setMode('camera');
+  modeBtns.camera.addEventListener('click', () => setMode('camera'));
+  modeBtns.stir.addEventListener('click', () => setMode('stir'));
   attachSeed(seed, true);
   window.addEventListener('resize', resize);
   if (window.ResizeObserver) new ResizeObserver(resize).observe(stage);
