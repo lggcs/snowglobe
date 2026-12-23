@@ -1,0 +1,35 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#0b0a0d">
+<meta name="description" content="A procedurally generated snow globe with a real particle-fluid snow simulation.">
+<title>Snow Globe</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<main class="stage" id="stage">
+  <canvas id="globe" aria-label="A glass snow globe containing a snowman, nativity, reindeer, Christmas tree, gifts, villagers and animals. Drag to orbit, shake to stir the snow."></canvas>
+
+  <header class="hud hud-top">
+    <p class="eyebrow">Procedural winter</p>
+    <h1>Snow Globe</h1>
+    <p class="plate">No. <span id="seed">—</span></p>
+  </header>
+
+  <div class="hud hud-bottom">
+    <p class="hint" id="hint">Drag to orbit · tap the globe to shake · Space to shake</p>
+    <div class="controls">
+      <button class="btn btn-primary" id="shake" type="button">Shake</button>
+      <button class="btn" id="new" type="button">New globe</button>
+    </div>
+  </div>
+
+  <div class="flurry" aria-hidden="true"></div>
+
+  <div class="fallback" id="fallback" hidden></div>
+</main>
+<script type="module" src="src/main.js"></script>
+</body>
+</html>

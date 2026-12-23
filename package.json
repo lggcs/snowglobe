@@ -1,0 +1,11 @@
+{
+  "name": "pivxel-snowglobe",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Procedural snow globe with a particle-fluid snow simulation",
+  "scripts": {
+    "test": "node --test test/",
+    "serve": "python3 -m http.server 8123 --bind 0.0.0.0"
+  }
+}
